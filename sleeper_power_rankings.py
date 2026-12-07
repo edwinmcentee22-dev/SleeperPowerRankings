@@ -1,5 +1,9 @@
 """Current-season Sleeper power rankings. Run in Colab or Python 3."""
 import math
+import json
+import re
+import zipfile
+from datetime import datetime
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import quote
@@ -15,6 +19,8 @@ WEIGHTS = {'Lineup':25,'Season scoring':20,'Recent form':15,'Record':10,
 RECENT_WEEKS = 3
 SESSION = requests.Session()
 BASE = 'https://api.sleeper.app/v1'
+HISTORY_PATH = Path('power_rankings_history.json')
+RANKING_VERSION = '1'  # Bump when the underlying scoring model changes.
 
 def api(path):
     r=SESSION.get(BASE+path,timeout=45); r.raise_for_status()
@@ -189,6 +195,7 @@ def analyze(league, rosters, users, weeks, future, players, completed, uid, curr
         record=f'{int(wins[i])}–{int(losses[i])}'+(f'–{int(ties[i])}' if ties[i] else '')
         rec={'Power rank':rank,'Team':names[i],'Standing':standing[i],'Record':record,'Power score':round(power[i],1),'PF':round(hist[:,i].sum(),2),'PPG':round(avg[i],1),'Last 3 PPG':round(recent[i],1),'All-play %':round(100*allplay[i],1),'Scoring floor':round(floor[i],1),'Lineup est.':round(line[i],1) if roster_ok else None,'Depth est.':round(dep[i],1) if roster_ok else None,'Next H2H win %':round(100*outlook[i],1) if upcoming_ok else None}
         owners={str(rosters[i].get('owner_id'))}|set(map(str,rosters[i].get('co_owners') or [])); rec['Your team']='Yes' if str(uid) in owners else ''
+        rec['Roster ID']=ids[i]
         rows.append(rec)
         strengths=sorted(weights,key=lambda k:(metric[k][i]-50)*weights[k],reverse=True); best=strengths[0]; worst=strengths[-1]
         def place(k): return int(rankdata(-np.asarray(raw[k]),method='min')[i])
@@ -205,14 +212,283 @@ def analyze(league, rosters, users, weeks, future, players, completed, uid, curr
         else: why+='No complete remaining regular-season schedule available; upcoming outlook excluded. '
         if gap>=2: why+='The underlying metrics support a higher rank than the standings alone.'
         elif gap<=-2: why+='The underlying metrics are less favorable than the standings alone.'
-        details.append({'Team':names[i],'Power rank':rank,'Explanation':why,**{f'{k} percentile':round(metric[k][i],1) for k in weights}})
+        details.append({'Team':names[i],'Roster ID':ids[i],'Power rank':rank,'Explanation':why,'Best factor':best,'Best factor rank':place(best),'Worst factor':worst,'Worst factor rank':place(worst),'Leading players':', '.join(name(p,players) for _,p,_ in stars[:2]) if roster_ok else '', 'Unavailable count':len(roster_data[i]['injured']) if roster_ok else 0,**{f'{k} percentile':round(metric[k][i],1) for k in weights}})
     notes=[f'Player history observations: {used_player_weeks}; minimum current active roster coverage: {min(coverage):.0%}; conflicting player-week observations discarded: {conflicts}.',f'Effective weights: '+', '.join(f'{k} {v:.1f}%' for k,v in weights.items())]
     if not roster_ok: notes.append('WARNING: roster strength/depth unavailable; other weights redistributed.')
     if not upcoming_ok: notes.append('Upcoming outlook omitted (regular season ended or schedule incomplete).')
     if not current_metadata: notes.append('Current injury flags not applied for a historical season; roster snapshot may not match the selected week.')
     return pd.DataFrame(rows),pd.DataFrame(details),notes
 
+def ranking_config():
+    return {'version': RANKING_VERSION, 'weights': dict(WEIGHTS), 'recent_weeks': RECENT_WEEKS}
+
+
+def load_history(path=HISTORY_PATH):
+    if not path.exists():
+        return {}
+    try:
+        obj=json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(obj,dict) or obj.get('schema')!=1 or not isinstance(obj.get('snapshots'),dict):
+            raise ValueError('Unrecognized history format')
+        return obj['snapshots']
+    except (OSError,ValueError,TypeError) as e:
+        raise ValueError(f'Cannot read {path}: {e}. Keep a backup and rename or repair the file before rerunning.') from e
+
+
+def save_history(history,path=HISTORY_PATH):
+    # Atomic replacement: an interrupted write should not destroy earlier snapshots.
+    tmp=path.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'schema':1,'snapshots':history},indent=2),encoding='utf-8')
+    tmp.replace(path)
+
+
+def history_key(season,lid,week):
+    return f'{season}:{lid}:{week}'
+
+
+def rank_map(df):
+    return {str(rid):int(rank) for rid,rank in zip(df['Roster ID'],df['Power rank'])}
+
+
+def historical_rosters(rosters,previous_rows):
+    # Matchup player lists are a historical roster proxy, not a full IR/taxi snapshot.
+    by_id={r['roster_id']:r for r in previous_rows}
+    result=[]
+    for r in rosters:
+        old=by_id.get(r['roster_id'],{})
+        ids=old.get('players')
+        if not isinstance(ids,list) or not ids:
+            raise ValueError(f"Week's player list unavailable for roster {r['roster_id']}")
+        result.append({**r,'players':ids,'reserve':[],'taxi':[]})
+    return result
+
+
+def add_movement(df,why,previous,source,completed):
+    df=df.copy(); why=why.copy()
+    prev=pd.array([previous.get(str(rid)) for rid in df['Roster ID']],dtype='Int64')
+    movement=prev-df['Power rank'].astype('Int64').array
+    labels=['N/A' if pd.isna(v) else (f'▲{v}' if v>0 else f'▼{-v}' if v<0 else '—') for v in movement]
+    df.insert(1,'Move',labels)
+    df['Previous rank']=prev
+    df['Rank change']=movement
+    df['Movement source']=source
+    by_id={str(rid):(pr,mv,label) for rid,pr,mv,label in zip(df['Roster ID'],prev,movement,labels)}
+    why['Previous rank']=pd.array([by_id[str(rid)][0] for rid in why['Roster ID']],dtype='Int64')
+    why['Rank change']=pd.array([by_id[str(rid)][1] for rid in why['Roster ID']],dtype='Int64')
+    why['Move']=[by_id[str(rid)][2] for rid in why['Roster ID']]
+    why['Movement source']=source
+    for i,row in why.iterrows():
+        v=row['Rank change']
+        if pd.isna(v): sentence=f'No comparable Week {completed-1} power rank available.'
+        elif v==0: sentence=f'Unchanged from Week {completed-1} (#{row["Previous rank"]}).'
+        else: sentence=f'{"Up" if v>0 else "Down"} {abs(v)} spot{"s" if abs(v)!=1 else ""} from Week {completed-1} (#{row["Previous rank"]}).'
+        if source=='Reconstructed': sentence+=' Prior rank is an estimate reconstructed from historical matchup data.'
+        why.at[i,'Explanation']+=' '+sentence
+    valid=df.dropna(subset=['Rank change'])
+    def movers(sign):
+        subset=valid[valid['Rank change']*sign>0]
+        if subset.empty: return 'None'
+        extreme=(subset['Rank change']*sign).max()
+        return ', '.join(f"{r['Team']} ({r['Move']})" for _,r in subset[subset['Rank change']*sign==extreme].iterrows())
+    notes=[] if valid.empty else [f'Biggest riser: {movers(1)} | Biggest faller: {movers(-1)}']
+    return df,why,notes
+
+
+def compare_previous(league,rosters,users,weeks,future,players,completed,uid,season,history,df,why):
+    lid=str(league['league_id']); source='Unavailable'; previous={}
+    snapshot=history.get(history_key(season,lid,completed-1))
+    if isinstance(snapshot,dict) and snapshot.get('config')==ranking_config():
+        ranks=snapshot.get('ranks')
+        if isinstance(ranks,dict) and set(ranks)==set(rank_map(df)) and all(type(v) is int for v in ranks.values()) and sorted(ranks.values())==list(range(1,len(ranks)+1)):
+            previous=ranks; source='Saved snapshot'
+    notes=[]
+    if source=='Saved snapshot':
+        notes.append(f'Movement vs W{completed-1}: saved ranking snapshot (as previously calculated; not an official ranking).')
+    elif completed>=3:
+        try:
+            old_rosters=historical_rosters(rosters,weeks[-2])
+            prior_df,_,_=analyze(league,old_rosters,users,weeks[:-1],[(completed,weeks[-1])]+future,players,completed-1,uid,False)
+            previous=rank_map(prior_df); source='Reconstructed'
+            notes.append(f'Movement vs W{completed-1}: reconstructed estimate using scores through W{completed-1} and that week’s matchup player lists. Historical injury, IR/taxi status and prior settings are not available; current player position metadata is used. Week {completed} scores are excluded from the prior ranking.')
+        except Exception as e:
+            notes.append(f'Movement unavailable: could not reconstruct W{completed-1} ({type(e).__name__}: {e}).')
+    else:
+        notes.append('Movement unavailable: model requires at least two completed weeks for a ranking.')
+    df,why,extras=add_movement(df,why,previous,source,completed)
+    return df,why,notes+extras
+
+
+# ====================== Shareable PNG graphics ======================
+
+def graphic_font(size, bold=False):
+    """Find scalable DejaVu fonts, including Matplotlib's pip-bundled copy."""
+    from PIL import ImageFont
+    filename='DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf'
+    candidates=[Path('/usr/share/fonts/truetype/dejavu')/filename,
+                Path('/usr/share/fonts/dejavu-sans-fonts')/filename]
+    try:
+        import matplotlib
+        candidates.append(Path(matplotlib.get_data_path())/'fonts'/'ttf'/filename)
+    except ImportError:
+        pass
+    candidates.append(filename)
+    for path in candidates:
+        try: return ImageFont.truetype(str(path),size)
+        except OSError: pass
+    raise RuntimeError('DejaVu Sans fonts unavailable. Run the dependency installation cell (including matplotlib), then retry.')
+
+
+def graphic_text(s):
+    # Common emoji rendered as readable text if the standard font lacks them.
+    emoji={'🥹':'[Holding back tears]','🏈':'[Football]','🚢':'[Ship]','📞':'[Phone]','🙌':'[Raised hands]'}
+    s=''.join(emoji.get(c,c if not (ord(c)>0xFFFF or c in '\ufe0f\u200d') else '') for c in str(s))
+    return s.strip() or '[Emoji team]'
+
+
+def wrap_pixels(draw, text, font, width):
+    lines=[]; line=''
+    for word in graphic_text(text).split():
+        if draw.textlength(word,font=font)>width:
+            if line: lines.append(line); line=''
+            chunk=''
+            for ch in word:
+                if chunk and draw.textlength(chunk+ch,font=font)>width:
+                    lines.append(chunk); chunk=''
+                chunk+=ch
+            line=chunk
+        else:
+            candidate=(line+' '+word).strip()
+            if line and draw.textlength(candidate,font=font)>width:
+                lines.append(line); line=word
+            else: line=candidate
+    if line: lines.append(line)
+    return lines
+
+
+
+def concise_analysis(row, detail, n):
+    """Two evidence-based sentences; full explanation remains in text/CSV."""
+    labels={'Lineup':'estimated starting lineup','Season scoring':'season scoring',
+            'Recent form':'recent scoring','Record':'win-loss record','Depth':'roster depth',
+            'Upcoming outlook':'remaining matchup outlook','All-play':'all-play performance',
+            'Consistency':'scoring floor'}
+    a=labels.get(detail['Best factor'],str(detail['Best factor']).lower())
+    b=labels.get(detail['Worst factor'],str(detail['Worst factor']).lower())
+    br=int(detail['Best factor rank']); wr=int(detail['Worst factor rank'])
+    if br==1 and wr==1:
+        lead=f'League-leading {a} supports this rank; even the smallest weighted contributor, {b}, ranks first.'
+    elif wr<=max(2,n//3):
+        lead=f'{a.capitalize()} (#{br}) drives the rating; even the weakest relative factor, {b}, ranks #{wr}.'
+    elif br>n/2:
+        lead=f'The strongest weighted factor is {a} (#{br}), while {b} (#{wr}) further limits the score.'
+    else:
+        lead=f'{a.capitalize()} (#{br}) supports this rank, while {b} (#{wr}) is the biggest relative limitation.'
+    delta=float(row['Last 3 PPG'])-float(row['PPG'])
+    trend=('Recent scoring is steady against the season average.' if abs(delta)<.15 else
+           f'Recent scoring is {abs(delta):.1f} PPG {"above" if delta>0 else "below"} season pace.')
+    return lead+' '+trend
+
+
+def render_graphic(league_name, season, completed, df, why, notes, path, median=False):
+    """Option 2: full-width light leaderboard, then three-column analysis.
+    Pixel-measured text, dynamic row heights, no clipping or truncation.
+    """
+    from PIL import Image, ImageDraw
+    from functools import lru_cache
+    W=2400; margin=48; gutter=22; inner=W-2*margin
+    bg='#f4f6f8'; panel='#ffffff'; alt='#e9edf2'; ink='#152538'; muted='#526477'; accent='#087d68'; line='#c9d4df'; red='#b43b45'
+    @lru_cache(None)
+    def font(s,b=False): return graphic_font(s,b)
+    dummy=ImageDraw.Draw(Image.new('RGB',(1,1)))
+    def wrap(s,z,w,b=False): return wrap_pixels(dummy,str(s),font(z,b),w)
+    def number(v,dec=1,suffix=''): return '—' if pd.isna(v) else f'{float(v):.{dec}f}{suffix}'
+    def move_color(s): return accent if s.startswith('▲') else red if s.startswith('▼') else muted
+    df=df.sort_values('Power rank').reset_index(drop=True)
+    details={str(r['Roster ID']):r for _,r in why.iterrows()}
+    metrics=[('REC','Record'),('STAND','Standing'),('PF','PF'),('PPG','PPG'),('LAST 3','Last 3 PPG'),('LINEUP','Lineup est.'),('DEPTH','Depth est.'),('FLOOR','Scoring floor'),('ALL-PLAY','All-play %'),('H2H WIN','Next H2H win %')]
+    cols=[('RK',70),('MOVE',105),('TEAM',420),('POWER',110)]+[(lab,125 if key in ('PF','All-play %','Next H2H win %') else 100) for lab,key in metrics]
+    scale=inner/sum(w for _,w in cols); widths=[w*scale for _,w in cols]
+    positions=[margin+sum(widths[:i]) for i in range(len(cols))]
+    # Premeasure every title, name, row and paragraph. Draw only after canvas size is known.
+    title=wrap(league_name,48,inner,True)
+    top=76+len(title)*58+56
+    table_y=top; y=table_y+54; table_plan=[]
+    for _,r in df.iterrows():
+        name_lines=wrap(r['Team'],27,widths[2]-24,True)
+        row_h=max(58,20+len(name_lines)*33)
+        table_plan.append((r,name_lines,y,row_h)); y+=row_h
+    analysis_y=y+20; y=analysis_y+55
+    cw=(inner-2*gutter)/3; story_plan=[]
+    for j in range(0,len(df),3):
+        group=[]
+        for i,(_,r) in enumerate(df.iloc[j:j+3].iterrows()):
+            d=details[str(r['Roster ID'])]; x=margin+i*(cw+gutter)
+            name_lines=wrap(r['Team'],26,cw-82,True)
+            desc=wrap(concise_analysis(r,d,len(df)),24,cw-12)
+            name_h=max(38,len(name_lines)*32+6); h=12+name_h+len(desc)*31+15
+            group.append((r,x,name_lines,desc,name_h,h))
+        rh=max(g[-1] for g in group)
+        for g in group: story_plan.append((y,*g))
+        y+=rh
+    src=str(df['Movement source'].iloc[0]) if len(df) else 'Unavailable'
+    src_text={'Saved snapshot':f'Movement vs W{completed-1}: saved ranking snapshot.',
+              'Reconstructed':f'Movement vs W{completed-1}: reconstructed estimate; past injury and reserve/taxi status may differ.',
+              'Unavailable':'Movement: N/A where a comparable prior rank is unavailable.'}.get(src,src)
+    footer=['Power score / 100 = weighted league-relative percentiles. Lineup, depth and remaining H2H win outlook are estimates.',
+            src_text+' Current roster/player metadata can differ from the selected week. Standings are modeled.']
+    if any('roster strength/depth unavailable' in s for s in notes): footer.append('Roster estimates excluded; remaining weights redistributed.')
+    if any('Upcoming outlook omitted' in s for s in notes): footer.append('Upcoming outlook omitted; remaining weights redistributed.')
+    footer_lines=[l for s in footer for l in wrap(s,20,inner)]
+    footer_y=y+10; H=math.ceil(footer_y+16+len(footer_lines)*29+15)
+    img=Image.new('RGB',(W,H),bg); draw=ImageDraw.Draw(img)
+    def text(x,y,s,z=24,b=False,c=ink,anchor='la'):
+        draw.text((round(x),round(y)),str(s),font=font(z,b),fill=c,anchor=anchor)
+    def fit(x,y,s,w,z=23,b=False,c=ink,anchor='ma'):
+        while dummy.textlength(str(s),font=font(z,b))>w and z>12: z-=1
+        if dummy.textlength(str(s),font=font(z,b))>w: raise ValueError(f'Table cell too wide: {s}')
+        text(x,y,s,z,b,c,anchor)
+    def rect(x,y,w,h,fill): draw.rounded_rectangle((round(x),round(y),round(x+w),round(y+h)),radius=7,fill=fill)
+    def sep(x,y,w): draw.line((round(x),round(y),round(x+w),round(y)),fill=line,width=2)
+    draw.rectangle((0,0,W,8),fill=accent)
+    text(margin,35,'FANTASY FOOTBALL  /  POWER RANKINGS',24,True,accent)
+    text(W-margin,35,f'WEEK {completed}  /  {season}',24,True,muted,'ra')
+    yy=76
+    for t in title: text(margin,yy,t,48,True); yy+=58
+    text(margin+2,yy+8,f'Through Week {completed}  •  {len(df)} teams  •  '+('H2H + median' if median else 'H2H only'),24,False,muted)
+    rect(margin,table_y,inner,48,alt)
+    for i,((lab,_),x,w) in enumerate(zip(cols,positions,widths)):
+        if i==2: text(x+12,table_y+12,lab,20,True,muted)
+        else: fit(x+w/2,table_y+12,lab,w-8,20,True,muted)
+    for i,(r,names,y,rh) in enumerate(table_plan):
+        rect(margin,y,inner,rh-4,panel if i%2==0 else alt)
+        vals=[str(int(r['Power rank'])),str(r['Move']),r['Team'],number(r['Power score'])]
+        for lab,key in metrics:
+            vals.append(str(r[key]) if key=='Record' else f"#{int(r[key])}" if key=='Standing' else number(r[key],2 if key=='PF' else 1,'%' if key in ('All-play %','Next H2H win %') else ''))
+        for k,(v,x,w) in enumerate(zip(vals,positions,widths)):
+            if k==2:
+                ny=y+(rh-4-len(names)*33)/2
+                for name_line in names: text(x+12,ny,name_line,27,True); ny+=33
+            else:
+                c=accent if k in (0,3) else move_color(v) if k==1 else ink
+                if k==8 and not pd.isna(r['Last 3 PPG']) and not pd.isna(r['PPG']): c=accent if r['Last 3 PPG']>r['PPG'] else red if r['Last 3 PPG']<r['PPG'] else ink
+                fit(x+w/2,y+(rh-4)/2-15,v,w-8,27 if k in (0,3) else 23,k in (0,3),c)
+    text(margin,analysis_y,'TEAM ANALYSIS',30,True,accent)
+    for y,r,x,names,desc,name_h,h in story_plan:
+        sep(x,y,cw); text(x+6,y+12,f"#{int(r['Power rank']):02d}",27,True,accent)
+        ny=y+12
+        for t in names: text(x+76,ny,t,26,True); ny+=32
+        yy=y+12+name_h
+        for t in desc: text(x+6,yy,t,24); yy+=31
+        assert yy<=y+h
+    sep(margin,footer_y,inner); yy=footer_y+13
+    for t in footer_lines: text(margin,yy,t,20,False,muted); yy+=29
+    path=Path(path); path.parent.mkdir(parents=True,exist_ok=True); img.save(path,optimize=True)
+    return path
+
+
 def main():
+    graphic_font(25); graphic_font(25, True)
+    print('Graphics fonts ready.')
     username=input('Sleeper username: ').strip()
     if not username: raise ValueError('Enter a Sleeper username')
     state=api('/state/nfl'); default_year=int(state.get('season') or 2026)
@@ -223,7 +499,12 @@ def main():
     print(f'Found {len(leagues)} leagues. Loading player metadata once...')
     try: players=api('/players/nfl')
     except Exception as e: print(f'Player metadata unavailable: {e}'); players={}
+    history=load_history()
+    if history: print(f'Loaded {len(history)} saved league/week snapshots from {HISTORY_PATH}.')
+    else: print('No saved ranking history. Previous-week ranks will be reconstructed where possible.')
     report=[]; combined=[]; explanations=[]; errors=[]
+    graphics_dir=Path(f"power_rankings_graphics_{season}_W{completed}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}")
+    graphics=[]; graphic_errors=[]
     caveat='Current roster snapshot; historical league-scored player points are used as forward-looking proxies, not live expert projections. No NFL bye-week/opponent projection or injury-return forecasting. Current injury flags may change. Recent form uses up to 3 completed weeks. All-play measures H2H only. Scoring floor = 25th percentile of historical team points. Power scores are league-relative weighted percentiles, not playoff probabilities. Custom seeding and unusual lineup rules may differ. Future H2H odds are heuristic normal-score estimates, not calibrated betting odds. Use the latest fully completed week for current rankings.'
     for league in leagues:
         lid=str(league['league_id']); nm=league.get('name',lid)
@@ -238,17 +519,44 @@ def main():
                 try: future.append((w,api(f'/league/{lid}/matchups/{w}')))
                 except Exception: future.append((w,[]))
             df,why,notes=analyze(league,rosters,users,weeks,future,players,completed,uid,season==default_year)
-            display(Markdown(f'## {nm} — through Week {completed}')); display(df)
+            df,why,movement_notes=compare_previous(league,rosters,users,weeks,future,players,completed,uid,season,history,df,why)
+            notes+=movement_notes
+            history[history_key(season,lid,completed)]={'config':ranking_config(),'ranks':rank_map(df)}
+            visible=df.drop(columns=['Roster ID','Previous rank','Rank change','Movement source'])
+            display(Markdown(f'## {nm} — through Week {completed}')); display(visible)
             for note in notes: print(note)
             for desc in why['Explanation']: print('\n'+desc)
-            report.append(f'{nm} | Through W{completed}\n'+'\n'.join(notes)+'\n\n'+df.to_string(index=False)+'\n\n'+'\n\n'.join(why['Explanation']))
+            report.append(f'{nm} | Through W{completed}\n'+'\n'.join(notes)+'\n\n'+visible.to_string(index=False)+'\n\n'+'\n\n'.join(why['Explanation']))
             combined.append(df.assign(League=nm,League_ID=lid)); explanations.append(why.assign(League=nm,League_ID=lid))
+            try:
+                slug=re.sub(r'[^a-zA-Z0-9]+','_',nm).strip('_')[:70] or 'league'
+                file=graphics_dir/f'{slug}_{lid}_W{completed}.png'
+                render_graphic(nm,season,completed,df,why,notes,file,median=bool(int((league.get('settings') or {}).get('league_average_match') or 0)))
+                graphics.append(file); print(f'Saved graphic: {file}')
+            except Exception as e:
+                msg=f'{nm}: {type(e).__name__}: {e}'; graphic_errors.append(msg); print('Graphic failed:',msg)
         except Exception as e:
             msg=f'{nm}: {type(e).__name__}: {e}'; errors.append(msg); print('Skipped:',msg)
     Path('all_leagues_power_rankings.txt').write_text(caveat+'\n\n'+'\n\n'.join(report)+'\n\nWarnings:\n'+'\n'.join(errors),encoding='utf-8')
     if combined:
+        save_history(history)
         pd.concat(combined,ignore_index=True).to_csv('power_rankings.csv',index=False)
         pd.concat(explanations,ignore_index=True).to_csv('power_ranking_explanations.csv',index=False)
-    print('\n'+caveat+'\nSaved all_leagues_power_rankings.txt and CSVs for successful leagues.')
+    print('\n'+caveat+'\nSaved all_leagues_power_rankings.txt and CSVs for successful leagues. Keep power_rankings_history.json to compare against saved ranks next week.')
+    if graphics:
+        archive=Path(f'power_rankings_graphics_{season}_W{completed}.zip')
+        with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
+            for p in graphics: z.write(p,p.name)
+        print(f'\nSaved {len(graphics)} PNGs in {archive}. Download the ZIP from the Colab Files panel.')
+        try:
+            from IPython.display import FileLink
+            display(FileLink(str(archive)))
+            display(FileLink(str(HISTORY_PATH)))
+        except Exception: pass
+        try:
+            from google.colab import files
+            files.download(str(archive))
+        except Exception: pass
+    if graphic_errors: print('Graphic warnings:\n'+'\n'.join(graphic_errors))
 
 if __name__=='__main__': main()

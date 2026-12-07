@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+.env
+all_leagues_power_rankings.txt
+power_rankings.csv
+power_ranking_explanations.csv
+power_rankings_history.json
+power_rankings_history.tmp
+power_rankings_graphics_*/
+power_rankings_graphics_*.zip
